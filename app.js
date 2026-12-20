@@ -1313,6 +1313,10 @@
       return container.setUpAuth().then(function (user) {
         if (user) gotUser(user);
         else waitForSignIn();
+      }, function (e) {
+        console.warn('Kip: setUpAuth failed', e);
+        waitForSignIn();
+        $('#gate-msg').textContent = 'iCloud said: ' + ((e && (e.ckErrorCode || e.reason || e.message)) || 'error');
       });
     }).catch(function (e) {
       if (model) { if (sync) sync.setStatus('offline', 'Could not reach iCloud'); return; }
@@ -1322,10 +1326,36 @@
   function waitForSignIn() {
     if (sync) sync.setStatus('signedout', 'Sign in again to keep syncing');
     showGate(model ? 'Sign in again to keep the log in step with her iPhone.' : '', { cont: !!model });
-    cloud.container.whenUserSignsIn().then(gotUser).catch(function () { });
+    cloud.waiting = true;
+    cloud.container.whenUserSignsIn().then(gotUser).catch(function (e) {
+      $('#gate-msg').textContent = 'Sign-in did not finish (' + ((e && (e.ckErrorCode || e.reason || e.message)) || 'error') + '). Try again.';
+    });
   }
+  // Apple's sign-in window can lose its link back to this page (Chrome cuts window.opener), so the
+  // usual hand-back never arrives. Two fallbacks: re-check the saved sign-in whenever this page
+  // comes back into focus, and when the sign-in window itself lands here (URL redirect) it signs in,
+  // tells this page through localStorage, and closes.
+  function recheckSignIn() {
+    if (!cloud.container || cloud.user || !cloud.waiting) return;
+    Promise.resolve(cloud.container.setUpAuth()).then(function (user) {
+      if (user && !cloud.user) gotUser(user);
+    }).catch(function (e) { console.warn('Kip: sign-in recheck failed', e); });
+  }
+  window.addEventListener('focus', recheckSignIn);
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') recheckSignIn(); });
+  window.addEventListener('storage', function (ev) { if (ev.key === 'kip.signedInAt') recheckSignIn(); });
+  var cameWithToken = /[?&#]ckWebAuthToken=/.test(location.href);
   function gotUser(user) {
+    if (cloud.user) return;
     cloud.user = user;
+    cloud.waiting = false;
+    if (cameWithToken) {
+      cameWithToken = false;
+      try { LS.setItem('kip.signedInAt', String(Date.now())); } catch (e) { }
+      try { history.replaceState(null, '', location.pathname); } catch (e) { }
+      // This is Apple's sign-in window landing back on Kip: hand over to the main window and close.
+      try { if (window.opener || window.name || history.length <= 3) window.close(); } catch (e) { }
+    }
     var name = user.userRecordName;
     var prev = LS.getItem('kip.cloud.user');
     LS.setItem('kip.mode', 'cloud');

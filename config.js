@@ -9,7 +9,7 @@ var KIP_CONFIG = {
   ENVIRONMENT: 'development',
 
   // Bump VERSION with every web release (the service worker cache is named after it, so phones pick it up).
-  VERSION: '1.0.0',
+  VERSION: '1.0.1',
 
   // Which iOS features this web build mirrors. When the iPhone app changes, add the change here
   // and port it, so the two stay in step. Newest first.
