@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Kip</title>
+<meta name="description" content="Kip, the baby feed, sleep and nappy log, shared with the iPhone app over iCloud.">
+<meta name="theme-color" content="#F3F1FB" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1C2040" media="(prefers-color-scheme: dark)">
+<meta name="color-scheme" content="light dark">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Kip">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="preload" href="fonts/nunito.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main id="app" hidden></main>
+
+<section id="gate" class="signin" hidden aria-labelledby="gate-title">
+  <div class="kipbox" id="gate-kip" aria-hidden="true"></div>
+  <h1 id="gate-title">Kip</h1>
+  <p>Sign in with your Apple ID to open the log you share with her iPhone.</p>
+  <div id="apple-sign-in-button"></div>
+  <p id="gate-msg" role="status"></p>
+  <div id="gate-accept" hidden style="width:100%;max-width:320px;display:flex;flex-direction:column;gap:8px">
+    <input type="text" id="gate-link" placeholder="https://www.icloud.com/share/…" aria-label="Invitation link">
+    <button class="kbtn" data-a="gateaccept">Open invitation</button>
+  </div>
+  <button class="kbtn" id="gate-continue" data-a="gatecontinue" hidden style="max-width:320px">Keep using the saved copy</button>
+  <button class="linkbtn" data-a="demo" style="max-width:320px">Try without iCloud</button>
+</section>
+
+<div id="sheets"></div>
+<div id="toast" aria-live="polite"></div>
+<div id="ck-holder" hidden><div id="apple-sign-out-button"></div></div>
+
+<script src="config.js"></script>
+<script src="engine.js"></script>
+<script src="model.js"></script>
+<script src="sync.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
