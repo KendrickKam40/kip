@@ -984,7 +984,7 @@
         '<button class="kbtn" data-a="acceptshare">' + ic('check') + 'Open invitation</button>';
     }
     h += '<button class="kbtn" data-a="syncnow">' + ic('sync') + 'Sync now</button>';
-    h += '<div id="signout-slot"></div>';
+    if (cloud.user) h += '<button class="kbtn" data-a="cloudsignout">' + ic('close') + 'Sign out of iCloud</button>';
     return h + '</div>';
   }
   function userName(u) {
@@ -994,15 +994,12 @@
     if (u.lookupInfo && u.lookupInfo.emailAddress) return u.lookupInfo.emailAddress;
     return 'your Apple ID';
   }
-  SHEETS.settings.mounted = function (s, el) {
-    var slot = el.querySelector('#signout-slot');
-    var btn = document.getElementById('apple-sign-out-button');
-    if (slot && btn) slot.appendChild(btn);
-  };
+  SHEETS.settings.mounted = function () { };
 
   // ---------------------------------------------------------------- actions (event delegation)
   var ACT = {
     settings: function () { openSheet('settings', SHEETS.settings.init()); },
+    cloudsignout: function () { signOutCloud(); },
     route: function (el) { push({ route: el.getAttribute('data-r') }); },
     back: function () { pop(); },
     home: function () { popTo(0); },
@@ -1273,90 +1270,70 @@
     $('#gate-kip').innerHTML = kipSVG('awake', false);
   }
 
-  // ----- iCloud (CloudKit JS)
-  function loadCloudKit() {
-    return new Promise(function (resolve, reject) {
-      if (window.CloudKit && window.CloudKit.configure) return resolve(window.CloudKit);
-      var done = false;
-      function ok() { if (!done && window.CloudKit && window.CloudKit.configure) { done = true; resolve(window.CloudKit); } }
-      window.addEventListener('cloudkitloaded', ok);
-      var s = document.createElement('script');
-      s.src = 'https://cdn.apple-cloudkit.com/ck/2/cloudkit.js';
-      s.async = true;
-      s.onload = function () { setTimeout(ok, 0); };
-      s.onerror = function () { if (!done) { done = true; reject(new Error('Could not load CloudKit')); } };
-      document.head.appendChild(s);
-      setTimeout(function () { if (!done) { done = true; reject(new Error('CloudKit took too long')); } }, 20000);
-    });
+  // ----- iCloud (CloudKit Web Services, Apple's documented web sign-in)
+  // Sign-in: Kip asks iCloud who is signed in; with no token iCloud answers 421 with Apple's sign-in
+  // page (redirectURL). Kip goes there in this same window; Apple sends the person back to Kip with
+  // ?ckWebAuthToken=… (the API token's "Sign In Callback" must be this site's address). Kip stores it,
+  // and every reply from iCloud swaps in a fresh one.
+  function takeTokenFromURL() {
+    var m = /[?&#]ckWebAuthToken=([^&#]*)/.exec(location.href);
+    if (!m) return false;
+    var raw = m[1];
+    var tok;
+    try { tok = decodeURIComponent(raw); } catch (e) { tok = raw; }
+    try { LS.setItem(SL.TOKEN_KEY, tok); LS.setItem('kip.signedInAt', String(Date.now())); } catch (e) { }
+    try { history.replaceState(null, '', location.pathname); } catch (e) { }
+    return true;
   }
-
+  function describe(e) {
+    if (!e) return 'error';
+    return (e.code || e.message || 'error') + (e.status ? ' ' + e.status : '') + (e.message && e.message !== e.code ? ': ' + e.message : '');
+  }
   function startCloud() {
     if (!C.API_TOKEN || C.API_TOKEN === 'PASTE_TOKEN_HERE') {
       showGate('The iCloud key is not set yet. Paste the API token into config.js (see README), or try Kip without iCloud.');
       return;
     }
-    loadCloudKit().then(function (CloudKit) {
-      CloudKit.configure({
-        containers: [{
-          containerIdentifier: C.CONTAINER,
-          apiTokenAuth: {
-            apiToken: C.API_TOKEN,
-            persist: true,
-            signInButton: { id: 'apple-sign-in-button', theme: 'black' },
-            signOutButton: { id: 'apple-sign-out-button', theme: 'black' }
-          },
-          environment: C.ENVIRONMENT
-        }]
+    var cameBack = takeTokenFromURL();
+    if (!cloud.auth) {
+      cloud.auth = new SL.RestAuth({
+        container: C.CONTAINER, environment: C.ENVIRONMENT, apiToken: C.API_TOKEN, storage: LS,
+        onSignedOut: function () {
+          if (!cloud.user) return;
+          cloud.user = null;
+          if (sync) { sync.db = null; sync.setStatus('signedout', 'Sign in again to keep syncing'); }
+          checkUser();
+        }
       });
-      var container = CloudKit.getDefaultContainer();
-      cloud.container = container;
-      return container.setUpAuth().then(function (user) {
-        if (user) gotUser(user);
-        else waitForSignIn();
-      }, function (e) {
-        console.warn('Kip: setUpAuth failed', e);
-        waitForSignIn();
-        $('#gate-msg').textContent = 'iCloud said: ' + ((e && (e.ckErrorCode || e.reason || e.message)) || 'error');
-      });
-    }).catch(function (e) {
-      if (model) { if (sync) sync.setStatus('offline', 'Could not reach iCloud'); return; }
-      showGate('Kip could not reach iCloud. Check the connection and try again. (' + (e && (e.ckErrorCode || e.message) || 'error') + ')');
+    }
+    if (cameBack) $('#gate-msg').textContent = 'Signing in…';
+    checkUser(cameBack);
+  }
+  function checkUser(cameBack) {
+    cloud.auth.currentUser().then(gotUser, function (e) {
+      if (e && e.code === 'AUTHENTICATION_REQUIRED') {
+        cloud.signInURL = e.redirectURL || '';
+        waitForSignIn(cameBack ? 'iCloud did not accept the sign-in (' + describe(e) + '). Check that the API token is for the ' + C.ENVIRONMENT + ' environment, then try again.' : '');
+      } else {
+        if (model) { if (sync) sync.setStatus('offline', 'Could not reach iCloud'); return; }
+        showGate('Kip could not reach iCloud. Check the connection and try again. (' + describe(e) + ')');
+      }
     });
   }
-  function waitForSignIn() {
+  function waitForSignIn(msg) {
     if (sync) sync.setStatus('signedout', 'Sign in again to keep syncing');
-    showGate(model ? 'Sign in again to keep the log in step with her iPhone.' : '', { cont: !!model });
-    cloud.waiting = true;
-    cloud.container.whenUserSignsIn().then(gotUser).catch(function (e) {
-      $('#gate-msg').textContent = 'Sign-in did not finish (' + ((e && (e.ckErrorCode || e.reason || e.message)) || 'error') + '). Try again.';
-    });
+    showGate(msg || (model ? 'Sign in again to keep the log in step with her iPhone.' : ''), { cont: !!model });
+    var slot = $('#apple-sign-in-button');
+    slot.innerHTML = '<button class="kbtn applebtn" type="button">' + 'Sign in with Apple ID</button>';
+    slot.firstChild.onclick = function () {
+      if (!cloud.signInURL) { checkUser(); return; }
+      location.href = cloud.signInURL;
+    };
   }
-  // Apple's sign-in window can lose its link back to this page (Chrome cuts window.opener), so the
-  // usual hand-back never arrives. Two fallbacks: re-check the saved sign-in whenever this page
-  // comes back into focus, and when the sign-in window itself lands here (URL redirect) it signs in,
-  // tells this page through localStorage, and closes.
-  function recheckSignIn() {
-    if (!cloud.container || cloud.user || !cloud.waiting) return;
-    Promise.resolve(cloud.container.setUpAuth()).then(function (user) {
-      if (user && !cloud.user) gotUser(user);
-    }).catch(function (e) { console.warn('Kip: sign-in recheck failed', e); });
-  }
-  window.addEventListener('focus', recheckSignIn);
-  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') recheckSignIn(); });
-  window.addEventListener('storage', function (ev) { if (ev.key === 'kip.signedInAt') recheckSignIn(); });
-  var cameWithToken = /[?&#]ckWebAuthToken=/.test(location.href);
   function gotUser(user) {
     if (cloud.user) return;
-    cloud.user = user;
-    cloud.waiting = false;
-    if (cameWithToken) {
-      cameWithToken = false;
-      try { LS.setItem('kip.signedInAt', String(Date.now())); } catch (e) { }
-      try { history.replaceState(null, '', location.pathname); } catch (e) { }
-      // This is Apple's sign-in window landing back on Kip: hand over to the main window and close.
-      try { if (window.opener || window.name || history.length <= 3) window.close(); } catch (e) { }
-    }
-    var name = user.userRecordName;
+    cloud.user = user || {};
+    var name = cloud.user.userRecordName || 'me';
     var prev = LS.getItem('kip.cloud.user');
     LS.setItem('kip.mode', 'cloud');
     mode = 'cloud';
@@ -1367,27 +1344,21 @@
       model.resetData();
     }
     LS.setItem('kip.cloud.user', name);
+    $('#apple-sign-in-button').innerHTML = '';
     showApp();
-    sync.db = new SL.CloudKitDB(cloud.container.sharedCloudDatabase);
+    sync.db = new SL.RestDB(cloud.auth, 'shared');
     sync.fetchNow();
-    cloud.container.whenUserSignsOut().then(function () {
-      cloud.user = null;
-      if (sync) { sync.db = null; sync.setStatus('signedout', 'Signed out of iCloud'); }
-      waitForSignIn();
-    }).catch(function () { });
     render();
   }
-  function acceptShare(link) {
-    var m = /\/share\/([A-Za-z0-9_\-]+)/.exec(link || '');
-    if (!m || !cloud.container) { if (model) { model.say('Paste the whole invitation link'); render(); } else $('#gate-msg').textContent = 'Paste the whole invitation link.'; return; }
-    Promise.resolve(cloud.container.acceptShares([m[1]])).then(function (r) {
-      if (r && r.hasErrors) throw r.errors[0];
-      if (sync) { sync.st.zone = null; sync.fetchNow(); }
-      if (model) { model.say('You are now sharing one log'); render(); }
-    }).catch(function (e) {
-      var msg = 'Kip could not open that invitation (' + ((e && (e.ckErrorCode || e.reason || e.message)) || 'error') + ')';
-      if (model) { model.say(msg); render(); } else $('#gate-msg').textContent = msg;
-    });
+  function signOutCloud() {
+    if (cloud.auth) cloud.auth.signOut();
+    cloud.user = null;
+    if (sync) { sync.db = null; sync.setStatus('signedout', 'Signed out of iCloud'); }
+    checkUser();
+  }
+  function acceptShare() {
+    var msg = 'Open the invitation on an iPhone, iPad or Mac signed in with your Apple ID, then come back here.';
+    if (model) { model.say(msg); render(); } else $('#gate-msg').textContent = msg;
   }
 
   // Pull on load, when the app comes back, on focus, and every 30 s while visible.

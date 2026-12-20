@@ -201,6 +201,115 @@
     }
   };
 
+
+  // ---------- CloudKit Web Services over plain fetch (no CloudKit JS) ----------
+  /**
+   * Apple's documented web flow: every request carries ckAPIToken and the user's ckWebAuthToken; each
+   * response returns a fresh web auth token (header X-Apple-CloudKit-Web-Auth-Token) and the old one
+   * stops working, so requests run one at a time and the newest token is always stored.
+   * cfg: {container, environment, apiToken, storage, onSignedOut(info)}
+   */
+  var TOKEN_KEY = 'kip.ck.webAuthToken';
+  function encodeToken(t) { return encodeURIComponent(t); }
+  function RestAuth(cfg) {
+    this.cfg = cfg;
+    this.chain = Promise.resolve();
+    this.lastError = null;
+  }
+  RestAuth.prototype = {
+    token: function () { try { return this.cfg.storage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } },
+    setToken: function (t) { try { if (t) this.cfg.storage.setItem(TOKEN_KEY, t); else this.cfg.storage.removeItem(TOKEN_KEY); } catch (e) { } },
+    base: function (database) {
+      return 'https://api.apple-cloudkit.com/database/1/' + this.cfg.container + '/' + this.cfg.environment + '/' + database + '/';
+    },
+    /** One request at a time, because each response replaces the token. Resolves {status, body}. */
+    request: function (database, op, body) {
+      var self = this;
+      var run = function () {
+        var url = self.base(database) + op + '?ckAPIToken=' + encodeURIComponent(self.cfg.apiToken);
+        var t = self.token();
+        if (t) url += '&ckWebAuthToken=' + encodeToken(t);
+        var init = { method: body ? 'POST' : 'GET', credentials: 'omit', cache: 'no-store' };
+        if (body) { init.body = JSON.stringify(body); init.headers = { 'Content-Type': 'text/plain;charset=UTF-8' }; }
+        return fetch(url, init).then(function (res) {
+          var fresh = res.headers.get('X-Apple-CloudKit-Web-Auth-Token');
+          if (fresh) self.setToken(fresh);
+          return res.text().then(function (txt) {
+            var json = {};
+            try { json = txt ? JSON.parse(txt) : {}; } catch (e) { json = { raw: txt }; }
+            if (!fresh && json && json.ckWebAuthToken) self.setToken(json.ckWebAuthToken);
+            if (res.status === 421 || json.serverErrorCode === 'AUTHENTICATION_REQUIRED') {
+              self.setToken('');
+              var err = SyncError('AUTHENTICATION_REQUIRED', json.reason || 'Sign in again');
+              err.redirectURL = json.redirectURL || '';
+              err.status = res.status;
+              self.lastError = err;
+              if (self.cfg.onSignedOut && t) self.cfg.onSignedOut(err);
+              throw err;
+            }
+            if (!res.ok) {
+              var e2 = SyncError(json.serverErrorCode || ('HTTP_' + res.status), json.reason || ('HTTP ' + res.status));
+              e2.status = res.status;
+              self.lastError = e2;
+              throw e2;
+            }
+            return json;
+          });
+        });
+      };
+      var p = this.chain.then(run, run);
+      this.chain = p.catch(function () { });
+      return p;
+    },
+    /** Resolves the signed-in user, or rejects with AUTHENTICATION_REQUIRED carrying redirectURL. */
+    currentUser: function () { return this.request('public', 'users/current'); },
+    signOut: function () { this.setToken(''); }
+  };
+
+  function RestDB(auth, database) { this.auth = auth; this.database = database || 'shared'; }
+  function recErrors(list) {
+    return list.filter(function (r) { return r && r.serverErrorCode; }).map(function (e) { return { recordName: e.recordName, code: e.serverErrorCode, raw: e }; });
+  }
+  RestDB.prototype = {
+    zones: function () {
+      return this.auth.request(this.database, 'zones/list').then(function (r) {
+        return (r.zones || []).map(function (z) { return z.zoneID || z; });
+      });
+    },
+    changes: function (zoneID, syncToken) {
+      var z = { zoneID: zoneID };
+      if (syncToken) z.syncToken = syncToken;
+      return this.auth.request(this.database, 'changes/zone', { zones: [z] }).then(function (r) {
+        var zz = (r.zones || [])[0] || {};
+        if (zz.serverErrorCode) throw SyncError(zz.serverErrorCode, zz.reason);
+        return { records: zz.records || [], syncToken: zz.syncToken || syncToken, moreComing: !!zz.moreComing };
+      });
+    },
+    save: function (zoneID, records) {
+      var ops = records.map(function (r) {
+        var rec = Object.assign({}, r);
+        delete rec.zoneID;
+        return { operationType: rec.recordChangeTag ? 'update' : 'create', record: rec };
+      });
+      return this.auth.request(this.database, 'records/modify', { operations: ops, zoneID: zoneID, atomic: false }).then(function (r) {
+        var list = r.records || [];
+        return { saved: list.filter(function (x) { return x && !x.serverErrorCode; }), errors: recErrors(list) };
+      });
+    },
+    remove: function (zoneID, names) {
+      var ops = names.map(function (n) { return { operationType: 'forceDelete', record: { recordName: n } }; });
+      return this.auth.request(this.database, 'records/modify', { operations: ops, zoneID: zoneID, atomic: false }).then(function (r) {
+        var list = r.records || [];
+        return { deleted: list.filter(function (x) { return x && !x.serverErrorCode; }).map(function (x) { return x.recordName; }), errors: recErrors(list) };
+      });
+    },
+    fetch: function (zoneID, names) {
+      return this.auth.request(this.database, 'records/lookup', { records: names.map(function (n) { return { recordName: n }; }), zoneID: zoneID }).then(function (r) {
+        return (r.records || []).filter(function (x) { return x && !x.serverErrorCode; });
+      });
+    }
+  };
+
   // ---------- the sync engine ----------
   /**
    * opts: db (CloudKitDB or anything with the same methods), storage, now(), onStatus(status)
@@ -504,7 +613,7 @@
   }
 
   var api = {
-    KipSync: KipSync, CloudKitDB: CloudKitDB, RemoteBatch: RemoteBatch,
+    KipSync: KipSync, CloudKitDB: CloudKitDB, RestAuth: RestAuth, RestDB: RestDB, TOKEN_KEY: TOKEN_KEY, RemoteBatch: RemoteBatch,
     buildRecord: buildRecord, decodeRecord: decodeRecord, utf8ToB64: utf8ToB64, b64ToUtf8: b64ToUtf8,
     ZONE: ZONE, STATE_KEY: STATE_KEY
   };
